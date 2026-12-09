@@ -73,7 +73,7 @@ def link_base(origin):
     local = parts.hostname in ("localhost", "127.0.0.1")
     if not known or (local and not settings.DEBUG):
         raise SigningError("Send it from the Payroll website, so the link works on the employee's phone.")
-    return origin
+    return origin + getattr(settings, "PUBLIC_LINK_PATH", "")
 
 
 def sign_link(base, token):

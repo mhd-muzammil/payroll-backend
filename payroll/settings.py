@@ -65,6 +65,11 @@ ALLOWED_HOSTS = [
 render_external_hostname = os.environ.get("RENDER_EXTERNAL_HOSTNAME")
 if render_external_hostname:
     ALLOWED_HOSTS.append(render_external_hostname)
+# Demo: the combined Teqtus portal serves this app from its own host.
+ALLOWED_HOSTS += [h.strip() for h in os.environ.get("EXTRA_ALLOWED_HOSTS", "").split(",") if h.strip()]
+# Demo: the portal serves the web app under a path (e.g. "/payroll"), so links
+# mailed to employees and candidates need it after the site's origin.
+PUBLIC_LINK_PATH = os.environ.get("PUBLIC_LINK_PATH", "").rstrip("/")
 
 # Application definition
 
