@@ -487,8 +487,8 @@ def _on_letterhead(front_pages_pdf, title):
     letterhead = PdfReader(str(LETTERHEAD)).pages[0]
     writer = PdfWriter()
     for page in PdfReader(io.BytesIO(front_pages_pdf)).pages:
-        page.merge_page(letterhead, over=False)
-        writer.add_page(page)
+        # pypdf 7 merges only into a page the writer holds: add, then merge.
+        writer.add_page(page).merge_page(letterhead, over=False)
     writer.add_metadata({"/Title": title, "/Author": COMPANY})
     out = io.BytesIO()
     writer.write(out)
@@ -634,8 +634,7 @@ def sign_pdf(sent_pdf, signature_png, signed_at, record, photo=None, signature_p
 
     writer = PdfWriter()
     for sent_page, ink_page in zip(sent.pages, PdfReader(io.BytesIO(ink.getvalue())).pages):
-        sent_page.merge_page(ink_page)
-        writer.add_page(sent_page)
+        writer.add_page(sent_page).merge_page(ink_page)
     writer.add_page(audit_page)
     writer.add_metadata({"/Title": "Appointment Order (signed)", "/Author": COMPANY})
     out = io.BytesIO()

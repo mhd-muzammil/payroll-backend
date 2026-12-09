@@ -195,8 +195,8 @@ def render_offer_letter_pdf(letter):
     template = PdfReader(str(TEMPLATE))
     words = PdfReader(io.BytesIO(buffer.getvalue()))
     for back, front in zip(template.pages, words.pages):
-        back.merge_page(front)
-        writer.add_page(back)
+        # pypdf 7 merges only into a page the writer holds: add, then merge.
+        writer.add_page(back).merge_page(front)
     writer.add_metadata({
         "/Title": f"Offer Letter - {letter.name}",
         "/Author": "Renderways Technology Private Limited",

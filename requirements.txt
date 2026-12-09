@@ -8,6 +8,7 @@ gunicorn==23.0.0
 openpyxl==3.1.5
 psycopg[binary]==3.3.4
 PyJWT==2.12.1
+pypdf>=6,<8  # used directly by the offer letter and appointment order PDFs
 python-dotenv==1.1.1
 sqlparse==0.5.5
 tzdata==2026.2
