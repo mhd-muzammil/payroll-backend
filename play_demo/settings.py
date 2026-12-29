@@ -19,8 +19,15 @@ os.environ["EMAIL_BACKEND"] = "django.core.mail.backends.dummy.EmailBackend"
 os.environ.setdefault("CORS_ALLOWED_ORIGINS", "https://payroll.systimus.in")
 
 from payroll.settings import *  # noqa: E402,F401,F403
-from payroll.settings import INSTALLED_APPS, MIDDLEWARE  # noqa: E402
+from payroll.settings import DATABASES, INSTALLED_APPS, MIDDLEWARE  # noqa: E402
 
 INSTALLED_APPS = [*INSTALLED_APPS, "play_demo.apps.PlayDemoConfig"]
 MIDDLEWARE = [*MIDDLEWARE, "play_demo.fresh_day.FreshDayAtSignIn"]
 DEMO_PASSWORD = os.environ.get("DEMO_PASSWORD", "")
+# SQLite: two requests that write at the same moment wait for each other instead
+# of one failing with "database is locked".
+DATABASES["default"]["OPTIONS"] = {
+    "timeout": 20,
+    "transaction_mode": "IMMEDIATE",
+    "init_command": "PRAGMA journal_mode=WAL;",
+}
