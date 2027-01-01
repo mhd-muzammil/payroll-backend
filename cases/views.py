@@ -27,6 +27,8 @@ from .pings import (
     coerce_number,
     ingest_batch,
     ingest_events,
+    register_row,
+    taken_after_logout,
 )
 from .tracks import snapped_trail
 from . import places
@@ -2069,6 +2071,20 @@ class TrackingViewSet(viewsets.ViewSet):
         cls._close_forgotten_sessions()
         return DutySession.objects.filter(engineer=employee, ended_at__isnull=True).first()
 
+    @classmethod
+    def end_open_duty(cls, employee):
+        """The engineer's own Logout: the duty ends now.
+
+        Every open row of it, not the newest alone. Two starts landing together
+        leave two, and the one left behind put the engineer back on duty, with
+        the phone recording, the next time the app was opened. A duty forgotten
+        on an earlier day is ended first, at its own last fix, not here.
+        """
+        cls._close_forgotten_sessions()
+        DutySession.objects.filter(engineer=employee, ended_at__isnull=True).update(
+            ended_at=timezone.now()
+        )
+
     def _duty_payload(self, employee):
         session = self._open_session(employee)
         # Today's distance, carried on the state the app already polls rather
@@ -2080,12 +2096,20 @@ class TrackingViewSet(viewsets.ViewSet):
         # roster and the engineer's history read a day with, and the way the
         # day view reads them, so all of them come to the same figure.
         today_km = _DayKm([employee.id], today).km(employee.id)
+        # Whether any phone has sent a position for this duty yet. An app that
+        # finds itself on duty without having started it -- the Login was made
+        # in a browser -- records only while none has: a second phone of the
+        # same engineer's would draw a second route into the day.
+        recorded = session is not None and LocationPing.objects.filter(
+            engineer=employee, timestamp__gte=session.started_at - km_rule.CLOCK_SKEW
+        ).exists()
         return {
             "on_duty": session is not None,
             "session_id": session.id if session else None,
             "started_at": session.started_at if session else None,
             "duration_minutes": session.duration_minutes() if session else 0,
             "today_km": today_km,
+            "recorded": recorded,
         }
 
     @action(detail=False, methods=["get"])
@@ -2109,6 +2133,16 @@ class TrackingViewSet(viewsets.ViewSet):
             not absence.is_day_mark(row)
             for row in Attendance.objects.filter(employee=employee, intime__date=timezone.localdate())
         )
+
+    @staticmethod
+    def _logged_out_today(employee):
+        """Whether today's Logout is on the register: one after the day's Login,
+        and not for later on. A Login on a day the office had marked keeps the
+        times that row already held, and an older Logout ends nothing."""
+        row = register_row(employee, timezone.localdate())
+        if row is None or row.outtime is None:
+            return False
+        return row.intime < row.outtime <= timezone.now()
 
     @action(detail=False, methods=["post"], url_path="start_duty")
     def start_duty(self, request):
@@ -2146,6 +2180,18 @@ class TrackingViewSet(viewsets.ViewSet):
         if session and timezone.localtime(session.started_at).date() < timezone.localdate():
             self._end_forgotten(session)
             session = None
+        # With today's Logout on the register only a Check In starts a duty
+        # again: somebody tapped that. The rest is the app putting right, by
+        # itself, a duty it finds missing. It reads the day off a list that may
+        # be older than the Logout -- one made in a browser, or whose answer
+        # never reached the phone -- and a duty started here would record the
+        # way home until 12:00 AM.
+        if not session and data.get("from") != "check_in" and self._logged_out_today(employee):
+            if data.get("from") == "repair":
+                return Response(self._duty_payload(employee))
+            # A page opened before "repair" was said records after any success,
+            # whatever the answer says.
+            return Response({"detail": "You have already logged out today."}, status=409)
         # Idempotent within the day: tapping Login twice (or a reconnect) must not
         # open a second overlapping session and double-count the day.
         if not session:
@@ -2157,10 +2203,7 @@ class TrackingViewSet(viewsets.ViewSet):
         employee = _get_employee(request.user)
         if not employee:
             raise NoEmployeeProfile()
-        session = self._open_session(employee)
-        if session:
-            session.ended_at = timezone.now()
-            session.save(update_fields=["ended_at"])
+        self.end_open_duty(employee)
         # Always report the resulting state, so "stop when already stopped" is a
         # success rather than an error the app has to special-case.
         return Response(self._duty_payload(employee))
@@ -2193,6 +2236,12 @@ class TrackingViewSet(viewsets.ViewSet):
             ).first()
             if existing:
                 return Response(LocationPingSerializer(existing).data, status=200)
+
+        # Taken after the engineer's own Logout: not kept. A success all the
+        # same: the app takes anything else for a fix that did not get through,
+        # and sends it again.
+        if taken_after_logout(employee, [ping.timestamp]):
+            return Response({"stored": 0, "after_logout": 1})
 
         ping.save()
         _note_contact(employee)

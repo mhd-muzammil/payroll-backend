@@ -92,6 +92,26 @@ def geofence_refusal(employee, request, trailing=""):
 
     return None
 
+
+def end_duty_with_the_day(employee):
+    """Logout ends the tracking duty too, here and not only when the app asks.
+
+    The app asks just after its Logout is accepted, and that second request can
+    be lost: the app swiped away on "Logged out", or a signal that lasted for
+    one request. The Logout button is gone by then, so nothing ended the duty
+    before 12:00 AM -- the app opened later went back to recording, and the way
+    home counted as kilometres. The Logout is already saved when this runs, and
+    nothing here may fail it.
+    """
+    from cases.views import TrackingViewSet
+
+    try:
+        with transaction.atomic():
+            TrackingViewSet.end_open_duty(employee)
+    except Exception:  # noqa: BLE001 - the app's own request still follows
+        logger.exception("could not end the duty of employee %s at Logout", employee.pk)
+
+
 class AttendanceViewSet(viewsets.ModelViewSet):
     serializer_class = AttendanceSerializer
     permission_classes = [IsAuthenticated]
@@ -1243,6 +1263,7 @@ class AttendanceViewSet(viewsets.ModelViewSet):
 
         existing.outtime = timezone.now()
         existing.save()
+        end_duty_with_the_day(employee)
         serializer = self.get_serializer(existing)
         return Response(serializer.data, status=200)
 

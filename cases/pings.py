@@ -14,6 +14,9 @@ Replaying a batch must not double the trail. A phone that posts a backlog, times
 out waiting for the answer, and posts it again has sent the same fixes twice —
 so each fix carries the phone's own id for it and a repeat is skipped rather
 than stored.
+
+A fix taken more than five minutes after the engineer's own Logout, and before
+their next duty, is not kept -- see taken_after_logout.
 """
 
 from __future__ import annotations
@@ -46,6 +49,10 @@ MAX_BATCH = 500
 # Most events one post may carry. A phone notices a handful of things in a day;
 # this is room for a long outage's worth, held and sent at once.
 MAX_EVENTS = 500
+
+# How long after a fix a duty may have begun and still be the one it was taken
+# on: a phone whose clock runs slow stamps its first fixes before the Login.
+SLOW_CLOCK = datetime.timedelta(hours=1)
 
 
 class PingRejected(ValueError):
@@ -172,6 +179,94 @@ def build_ping(employee, payload, case_lookup, now=None):
     )
 
 
+def register_row(employee, day):
+    """The register's record of this engineer's `day`, or None.
+
+    The newest, which is the one the app goes by: a Logout tapped by mistake is
+    sometimes put right with a second record, and that day is not over.
+    """
+    from attendance.models import Attendance
+
+    return Attendance.objects.filter(employee=employee, intime__date=day).order_by("-id").first()
+
+
+def _recorded_until(employee, duties):
+    """Where the recording that `duties` began has ended, or None if it has not.
+
+    `duties` are newest first. Only the last day among them counts, and only a
+    Logout ends it: a duty still open has not ended, and `ended_at` of one the
+    midnight sweep closed is no more than the last fix the server had.
+
+    The register has its say as well, because the office can put a mistaken
+    Logout right there -- clear it, move it, write a second record -- and that
+    tells neither the duty nor the phone. No Logout on it, and the day goes on;
+    a later one, and it went on until then.
+    """
+    from attendance import absence
+
+    from . import km_rule
+
+    day = timezone.localtime(duties[0].started_at).date()
+    duties = [duty for duty in duties if timezone.localtime(duty.started_at).date() == day]
+    if any(duty.is_open or duty.auto_closed for duty in duties):
+        return None
+    ended = max(duty.ended_at for duty in duties)
+    row = register_row(employee, day)
+    if row is not None and not absence.is_day_mark(row):
+        if row.outtime is None:
+            return None
+        ended = max(ended, row.outtime)
+    return ended + km_rule.CLOCK_SKEW
+
+
+def taken_after_logout(employee, moments):
+    """Those of `moments` that came after this engineer's own Logout, as a set.
+
+    Logout ends the recording: the app says so, and so does the privacy policy.
+    A phone the Logout did not reach -- it was made in a browser, or the app
+    was closed or had no signal -- goes on taking positions and sending them,
+    and the office watched somebody go home.
+
+    Each is judged by the duty it was TAKEN on, never by when it arrived. A fix
+    the phone held with no signal was taken on duty however late it comes, and
+    one from the evening is still from the evening when the phone delivers it
+    after the next morning's Login.
+
+    CLOCK_SKEW past the Logout, the furthest the km rule reaches for a phone
+    whose clock runs fast, so nothing the kilometres count is ever refused. And
+    when in doubt the fix is stored, as it always was: the phone lets go of
+    what it has sent, and nobody can bring it back.
+    """
+    from .models import DutySession
+
+    moments = set(moments)
+    if not moments:
+        return set()
+    late = set()
+    until = {}
+    try:
+        with transaction.atomic():
+            # Newest first, and enough of them for the backlog a phone may hold.
+            duties = list(
+                DutySession.objects.filter(
+                    engineer=employee, started_at__lte=max(moments) + SLOW_CLOCK
+                ).order_by("-started_at", "-id")[:20]
+            )
+            for moment in moments:
+                begun = [duty for duty in duties if duty.started_at <= moment + SLOW_CLOCK]
+                if not begun:
+                    continue
+                newest = begun[0].pk
+                if newest not in until:
+                    until[newest] = _recorded_until(employee, begun)
+                if until[newest] is not None and moment > until[newest]:
+                    late.add(moment)
+    except Exception:  # noqa: BLE001 - never cost anybody a fix
+        logger.exception("could not read the duties of engineer %s", employee.pk)
+        return set()
+    return late
+
+
 def ingest_batch(employee, payloads, case_lookup):
     """Store a backlog. Returns what happened to each fix, by count.
 
@@ -220,8 +315,19 @@ def ingest_batch(employee, payloads, case_lookup):
             seen_here.add(key)
         fresh.append(candidate)
 
-    LocationPing.objects.bulk_create(fresh, batch_size=200)
-    return {"stored": len(fresh), "duplicates": duplicates, "rejected": rejected}
+    late = taken_after_logout(employee, [fix.timestamp for fix in fresh])
+    kept = [fix for fix in fresh if fix.timestamp not in late]
+    LocationPing.objects.bulk_create(kept, batch_size=200)
+    result = {"stored": len(kept), "duplicates": duplicates, "rejected": rejected}
+    # Said apart, never under `rejected`: the phone did nothing wrong, and has
+    # to let these go rather than send them again.
+    if len(kept) < len(fresh):
+        result["after_logout"] = len(fresh) - len(kept)
+        logger.info(
+            "engineer %s: %s fixes taken after the Logout, not kept",
+            employee.pk, result["after_logout"],
+        )
+    return result
 
 
 def _place(value):
@@ -299,6 +405,13 @@ def ingest_events(employee, payloads):
             continue
         seen_here.add(candidate.client_key)
         fresh.append(candidate)
+
+    # What the phone noticed is kept after a Logout too -- a "network back" ends
+    # an outage that began on duty -- but not where it was.
+    late = taken_after_logout(employee, [event.at for event in fresh])
+    for event in fresh:
+        if event.at in late:
+            event.latitude = event.longitude = None
 
     try:
         with transaction.atomic():
